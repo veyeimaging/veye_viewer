@@ -12,6 +12,7 @@
 #   ./setup.sh --build      Also install the build/compile toolchain
 #   ./setup.sh --ide        Also install Qt Creator
 #   ./setup.sh --no-i2c     Skip adding the current user to the i2c group
+#   ./setup.sh --allow-hold Allow apt to change packages pinned by apt-mark hold
 #   ./setup.sh --help       Show help
 #
 # Note: only apt-based distros are covered (Ubuntu / Debian / Raspbian /
@@ -26,15 +27,19 @@ set -uo pipefail
 WANT_BUILD=0
 WANT_IDE=0
 WANT_I2C=1
+WANT_ALLOW_HOLD=0
 SHOW_HELP=0
+
+ORIG_ARGS="$*"
 
 for arg in "$@"; do
     case "$arg" in
-        --run)      : ;;   # runtime deps are always installed; kept for clarity
-        --build)    WANT_BUILD=1 ;;
-        --ide)      WANT_IDE=1 ;;
-        --no-i2c)   WANT_I2C=0 ;;
-        -h|--help)  SHOW_HELP=1 ;;
+        --run)        : ;;   # runtime deps are always installed; kept for clarity
+        --build)      WANT_BUILD=1 ;;
+        --ide)        WANT_IDE=1 ;;
+        --no-i2c)     WANT_I2C=0 ;;
+        --allow-hold) WANT_ALLOW_HOLD=1 ;;
+        -h|--help)    SHOW_HELP=1 ;;
         *)
             echo "Unknown argument: $arg" >&2
             SHOW_HELP=1
@@ -53,6 +58,9 @@ Usage: ./setup.sh [options...]
                (Qt5 dev headers, cmake, g++, make, gdb, lupdate/lrelease)
   --ide        Additionally install Qt Creator
   --no-i2c     Do not add the current user to the i2c group
+  --allow-hold Let apt upgrade packages that the image pins with
+               'apt-mark hold' (vendor boards pin v4l-utils, gstreamer,
+               libmali, ...). Off by default: installed == satisfied.
   -h, --help   Show this help
 
 Examples:
@@ -120,34 +128,121 @@ fi
 #   libqt5opengl5-dev     - Qt5 OpenGL
 #   qttools5-dev(-tools)  - lupdate / lrelease (compile config/*.ts translations)
 #   cmake g++ make gdb    - build chain and debugger
+#
+# Names joined by "|" are alternatives; the first one apt actually knows wins.
+# Ubuntu 24.04 renamed the Qt5 runtime libraries during the time_t ("t64")
+# transition, so plain libqt5core5a no longer resolves there.
 # ---------------------------------------------------------------------------
-RUN_DEPS=(gawk v4l-utils libqt5opengl5 libqt5widgets5 libqt5gui5 libqt5core5a)
+RUN_DEPS=(gawk v4l-utils "libqt5opengl5|libqt5opengl5t64" "libqt5widgets5|libqt5widgets5t64"
+          "libqt5gui5|libqt5gui5t64" "libqt5core5a|libqt5core5at64")
 BUILD_DEPS=(cmake g++ make gdb qtbase5-dev qttools5-dev qttools5-dev-tools libqt5opengl5-dev)
 IDE_DEPS=(qtcreator)
 
-PACKAGES=("${RUN_DEPS[@]}")
-[ "$WANT_BUILD" -eq 1 ] && PACKAGES+=("${BUILD_DEPS[@]}")
-[ "$WANT_IDE" -eq 1 ]   && PACKAGES+=("${IDE_DEPS[@]}")
+REQUESTED=("${RUN_DEPS[@]}")
+[ "$WANT_BUILD" -eq 1 ] && REQUESTED+=("${BUILD_DEPS[@]}")
+[ "$WANT_IDE" -eq 1 ]   && REQUESTED+=("${IDE_DEPS[@]}")
 
-# de-duplicate
-mapfile -t PACKAGES < <(printf '%s\n' "${PACKAGES[@]}" | awk '!seen[$0]++')
+# ---------------------------------------------------------------------------
+# Package state helpers (all read-only, no root needed)
+# ---------------------------------------------------------------------------
+pkg_available()  { apt-cache show "$1" >/dev/null 2>&1; }
+pkg_installed()  { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+pkg_held()       { grep -Fxq -- "$1" "$HELD_FILE"; }
+pkg_upgradable() {
+    [ "$(dpkg-query -W -f='${Version}' "$1" 2>/dev/null)" != \
+      "$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/{print $2}')" ]
+}
+
+# Vendor images (Orange Pi / Rockchip / Raspberry Pi OS ...) pin a long list of
+# packages with "apt-mark hold", and v4l-utils is one of them. Handing an
+# already-installed pinned package to "apt-get install -y" means asking for an
+# upgrade, which apt then refuses for the whole transaction:
+#   E: Held packages were changed and -y was used without
+#     --allow-change-held-packages
+# "Installed" therefore counts as satisfied and is never sent to apt.
+HELD_FILE="$(mktemp)"
+apt-mark showhold >"$HELD_FILE" 2>/dev/null
+
+PACKAGES=()          # missing -> passed to apt
+SKIPPED=()           # already present
+HELD_KEPT=()         # present, pinned, newer version available (left alone)
+HELD_TO_INSTALL=()   # missing AND pinned -> apt will likely refuse
+UNRESOLVED=()
+
+for spec in "${REQUESTED[@]}"; do
+    name=""
+    IFS='|' read -ra candidates <<<"$spec"
+    for cand in "${candidates[@]}"; do
+        if pkg_available "$cand"; then name="$cand"; break; fi
+    done
+    if [ -z "$name" ]; then
+        UNRESOLVED+=("$spec")
+        continue
+    fi
+    if pkg_installed "$name"; then
+        SKIPPED+=("$name")
+        if pkg_held "$name" && pkg_upgradable "$name"; then
+            HELD_KEPT+=("$name")
+        fi
+        continue
+    fi
+    PACKAGES+=("$name")
+done
+
+# de-duplicate (keeps order)
+if [ "${#PACKAGES[@]}" -gt 0 ]; then
+    mapfile -t PACKAGES < <(printf '%s\n' "${PACKAGES[@]}" | awk '!seen[$0]++')
+fi
+for p in "${PACKAGES[@]}"; do
+    pkg_held "$p" && HELD_TO_INSTALL+=("$p")
+done
+
+if [ "${#UNRESOLVED[@]}" -gt 0 ]; then
+    warn "No apt package matches: ${UNRESOLVED[*]}"
+    warn "  Package names differ between distros; install them manually if really needed."
+fi
+[ "${#SKIPPED[@]}" -gt 0 ] && info "Already installed, left untouched: ${SKIPPED[*]}"
+if [ "${#HELD_KEPT[@]}" -gt 0 ]; then
+    info "Pinned by the image (apt-mark hold), kept on the installed version: ${HELD_KEPT[*]}"
+    info "  veye_viewer only needs them present; force an update with: sudo apt-mark unhold <pkg>"
+fi
 
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
-info "Refreshing apt package index ..."
-if ! $SUDO apt-get update; then
-    warn "apt-get update failed; continuing with possibly cached indexes."
-fi
-
-info "Installing packages: ${PACKAGES[*]}"
-# DEBIAN_FRONTEND=noninteractive avoids interactive popups (e.g. popconf) hanging the run
-if $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}"; then
-    ok "Dependencies installed."
+if [ "${#PACKAGES[@]}" -eq 0 ]; then
+    ok "All required packages are present; nothing to install."
 else
-    err "Some packages failed to install; check the apt output above (network / sources / package names)."
-    exit 1
+    info "Refreshing apt package index ..."
+    if ! $SUDO apt-get update; then
+        warn "apt-get update failed; continuing with possibly cached indexes."
+    fi
+
+    APT_OPTS=(-y)
+    [ "$WANT_ALLOW_HOLD" -eq 1 ] && APT_OPTS+=(--allow-change-held-packages)
+    if [ "${#HELD_TO_INSTALL[@]}" -gt 0 ] && [ "$WANT_ALLOW_HOLD" -ne 1 ]; then
+        warn "These are pinned with apt-mark hold, apt may refuse: ${HELD_TO_INSTALL[*]}"
+        warn "  Re-run with --allow-hold (or: sudo apt-mark unhold <pkg>)."
+    fi
+
+    info "Installing packages: ${PACKAGES[*]}"
+    APT_LOG="$(mktemp)"
+    # DEBIAN_FRONTEND=noninteractive avoids interactive popups (e.g. popconf) hanging the run
+    if $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install "${APT_OPTS[@]}" "${PACKAGES[@]}" 2>&1 | tee "$APT_LOG"; then
+        ok "Dependencies installed."
+    else
+        err "Some packages failed to install; check the apt output above (network / sources / package names)."
+        if grep -q 'Held packages were changed' "$APT_LOG"; then
+            err "apt refused because the image pins part of this set (apt-mark hold)."
+            err "Re-run with:  ./setup.sh ${ORIG_ARGS} --allow-hold"
+        fi
+        rm -f "$APT_LOG"
+        rm -f "$HELD_FILE"
+        exit 1
+    fi
+    rm -f "$APT_LOG"
 fi
+rm -f "$HELD_FILE"
 
 # ---------------------------------------------------------------------------
 # Grant executable bits to start/probe scripts (the app execs them directly)
